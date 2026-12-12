@@ -1,5 +1,5 @@
 // SafeNotes — навчальний міні-проєкт.
-// ⚠️ ВРАЗЛИВА ВЕРСІЯ: містить SQL-ін'єкцію та IDOR навмисно, для демонстрації.
+// ✅ ВИПРАВЛЕНА ВЕРСІЯ: параметризований SQL, перевірка власника, валідація q.
 using Microsoft.Data.Sqlite;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,10 +12,11 @@ Database.Init(ConnectionString);
 static string? GetUser(HttpContext ctx) => ctx.Request.Headers["X-User"].FirstOrDefault();
 
 // GET /notes/{id} — отримати одну нотатку.
-// ВРАЗЛИВІСТЬ (IDOR): не перевіряємо, чи нотатка належить поточному користувачу.
+// ВИПРАВЛЕНО (IDOR): чужу нотатку не віддаємо — відповідаємо 404, ніби її немає.
 app.MapGet("/notes/{id:int}", (int id, HttpContext ctx) =>
 {
-    if (string.IsNullOrEmpty(GetUser(ctx))) return Results.Unauthorized();
+    var user = GetUser(ctx);
+    if (string.IsNullOrEmpty(user)) return Results.Unauthorized();
 
     using var conn = new SqliteConnection(ConnectionString);
     conn.Open();
@@ -25,21 +26,27 @@ app.MapGet("/notes/{id:int}", (int id, HttpContext ctx) =>
 
     using var r = cmd.ExecuteReader();
     if (!r.Read()) return Results.NotFound();
-    return Results.Ok(new Note(r.GetInt32(0), r.GetString(1), r.GetString(2)));
+    var note = new Note(r.GetInt32(0), r.GetString(1), r.GetString(2));
+    if (note.Owner != user) return Results.NotFound(); // не власник → 404
+    return Results.Ok(note);
 });
 
 // GET /notes/search?q=... — пошук у своїх нотатках.
-// ВРАЗЛИВІСТЬ (SQL-ін'єкція): q вклеюється прямо в текст SQL-запиту.
+// ВИПРАВЛЕНО (SQL-ін'єкція): q і user передаються як параметри, а не вклеюються в SQL.
 app.MapGet("/notes/search", (string? q, HttpContext ctx) =>
 {
     var user = GetUser(ctx);
     if (string.IsNullOrEmpty(user)) return Results.Unauthorized();
 
+    q ??= "";
+    if (q.Length > 50) return Results.BadRequest("Параметр q не може бути довшим за 50 символів.");
+
     using var conn = new SqliteConnection(ConnectionString);
     conn.Open();
     var cmd = conn.CreateCommand();
-    cmd.CommandText = "SELECT Id, Owner, Text FROM Notes WHERE Owner = '" + user +
-                      "' AND Text LIKE '%" + q + "%'";
+    cmd.CommandText = "SELECT Id, Owner, Text FROM Notes WHERE Owner = $owner AND Text LIKE $q";
+    cmd.Parameters.AddWithValue("$owner", user);
+    cmd.Parameters.AddWithValue("$q", "%" + q + "%");
 
     var notes = new List<Note>();
     using var r = cmd.ExecuteReader();
